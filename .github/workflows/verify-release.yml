@@ -1,0 +1,48 @@
+# Downloads a published release the way a visitor does, without a token, and
+# checks every file against release.json and SHA256SUMS.txt. It also runs weekly,
+# because a file can be replaced after publishing.
+name: Verify release
+
+on:
+  release:
+    types: [published, edited]
+  schedule:
+    - cron: '43 5 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: verify-release
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      LATEST: https://github.com/${{ github.repository }}/releases/latest
+    steps:
+      - name: Download and check
+        run: |
+          status="$(curl -sL -o release.json -w '%{http_code}' --retry 3 "${LATEST}/download/release.json")"
+          if [[ "${status}" == 404 && "${GITHUB_EVENT_NAME}" != release ]]; then
+            if [[ "$(curl -s -o /dev/null -w '%{redirect_url}' "${LATEST}")" == */releases ]]; then
+              echo '::notice::No release is published yet, so there is nothing to check.'
+              exit 0
+            fi
+          fi
+          [[ "${status}" == 200 ]] || { echo "::error::release.json answered ${status}"; exit 1; }
+
+          tag="$(jq -er 'select(.schemaVersion == 1 and .tag == "v\(.version)-\(.stage)" and (.files | length) > 0) | .tag' release.json)"
+          files="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
+          curl -fsSL --retry 3 -O "${files}/SHA256SUMS.txt"
+          jq -r '.files[].name' release.json | while IFS= read -r name; do
+            [[ "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+            curl -fsSL --retry 3 -O "${files}/${name}"
+            size="$(jq -r --arg name "${name}" '.files[] | select(.name == $name) | .sizeBytes' release.json)"
+            [[ "$(stat -c %s "${name}")" == "${size}" ]] || { echo "::error::${name} is not ${size} bytes"; exit 1; }
+          done
+          jq -r '.files[] | "\(.sha256)  \(.name)"' release.json > manifest.sums
+          sha256sum --check --strict manifest.sums
+          diff <(sort manifest.sums) <(sort SHA256SUMS.txt)
+          echo "Every file of ${tag} matches." >> "${GITHUB_STEP_SUMMARY}"
